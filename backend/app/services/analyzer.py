@@ -3,8 +3,6 @@ import ipaddress
 import re
 from urllib.parse import urlparse
 
-RISK_BANDS = [(20, "Low"), (40, "Medium"), (60, "High"), (80, "Critical"), (101, "Critical")]
-
 PATTERNS = [
     ("urgency", re.compile(r"\b(immediately|urgent|act now|within 24 hours|expires today|final warning|right away|asap)\b", re.I), 12, "Urgency pressure", "The message creates pressure to act before you can verify it."),
     ("account_threat", re.compile(r"\b(account (?:will be|has been|is) (?:suspended|locked|disabled)|unusual (?:activity|sign.?in)|security alert|verify your account)\b", re.I), 16, "Account security alert", "A sudden account warning can be used to push you toward a fake sign-in page."),
@@ -16,9 +14,21 @@ PATTERNS = [
     ("impersonation", re.compile(r"\b(ceo|payroll|it support|help desk|tax department|bank security|customer support)\b", re.I), 7, "Possible impersonation", "The message claims an authority or trusted organization without independent verification."),
     ("secrecy", re.compile(r"\b(keep this (?:confidential|secret)|do not tell|don't tell|only you can|bypass normal)\b", re.I), 12, "Secrecy or process bypass", "Requests for secrecy or bypassing normal checks are common social-engineering tactics."),
 ]
+
+# Indic scripts and common transliterations catch mixed-language scam cues without external translation.
+MULTILINGUAL_PATTERNS = [
+    ("urgency", re.compile(r"तुरंत|अभी|आज ही|शीघ्र|अंतिम चेतावनी|turant|abhi|aaj hi|jaldi karein|urgent hai|এখনই|জরুরি|உடனே|அவசரம்|వెంటనే|అత్యవసరం", re.I), 12, "Urgency pressure", "Urgent language in the message pressures the reader to act before checking the request."),
+    ("account_threat", re.compile(r"खाता (?:बंद|ब्लॉक|निलंबित)|असामान्य गतिविधि|खाता सत्यापित|khata band|account (?:band|block|suspend)|kyc (?:update|verify)|অ্যাকাউন্ট বন্ধ|கணக்கு முடக்கம்|ఖాతా బ్లాక్", re.I), 16, "Account security alert", "The message warns about an account in a way that may push the reader to a fake sign-in page."),
+    ("credential_request", re.compile(r"पासवर्ड|ओ\s?टी\s?पी|वन टाइम पासवर्ड|सत्यापन कोड|पिन साझा|otp (?:batao|bhejo|share|do)|password (?:bhejo|batao|share)|pin batao|ওটিপি|পাসওয়ার্ড|கடவுச்சொல்|ஓடிபி|పాస్‌వర్డ్|ఓటీపీ", re.I), 24, "Credential or code request", "The message asks for a password, PIN, or one-time code."),
+    ("financial_pressure", re.compile(r"पैसे भेजें|राशि जमा|भुगतान करें|बैंक विवरण|शुल्क जमा|रिफंड|paise bhej|paisa bhej|payment kare|bank details|refund ke liye|টাকা পাঠান|ব্যাংক বিবরণ|பணம் அனுப்பு|డబ్బు పంపండి", re.I), 16, "Financial pressure", "The message requests money, a payment, or bank details."),
+    ("prize_claim", re.compile(r"इनाम|लॉटरी|पुरस्कार|जीत गए|आपने जीता|inaam|lottery jeet|aap jeete|পুরস্কার|লটারি|பரிசு|బహుమతి", re.I), 16, "Prize or reward claim", "The message uses a prize or reward claim, a common way to solicit fees or personal details."),
+    ("fear_language", re.compile(r"गिरफ्तार|पुलिस कार्रवाई|जुर्माना|कानूनी कार्रवाई|खाता बंद कर दिया जाएगा|giraftari|jurmana|police case|legal action|জরিমানা|গ্রেপ্তার|கைது|జరిమానా", re.I), 12, "Fear-based language", "Threatening consequences can pressure the reader into acting without verification."),
+]
+
 BRANDS = ("paypal", "google", "microsoft", "apple", "amazon", "netflix", "facebook", "instagram", "whatsapp", "sbi", "hdfc", "icici", "fedex", "dhl")
 SHORTENERS = {"bit.ly", "tinyurl.com", "t.co", "goo.gl", "is.gd", "buff.ly", "ow.ly", "rebrand.ly"}
 URL_RE = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>\"']+")
+LATIN_HINT_RE = re.compile(r"(?i)\b(turanta?|abhi|aaj|khata|paise|paisa|bhejo|bhej|inaam|jeet|jurmana|giraftari|batao|kar dein|kar do|band ho jayega)\b")
 
 
 def risk_level(score):
@@ -29,6 +39,24 @@ def risk_level(score):
     return "Critical"
 
 
+def detect_languages(content):
+    detected = []
+    script_checks = [
+        ("Hindi / Marathi", r"[\u0900-\u097f]"),
+        ("Bengali", r"[\u0980-\u09ff]"),
+        ("Tamil", r"[\u0b80-\u0bff]"),
+        ("Telugu", r"[\u0c00-\u0c7f]"),
+    ]
+    for label, pattern in script_checks:
+        if re.search(pattern, content):
+            detected.append(label)
+    if LATIN_HINT_RE.search(content):
+        detected.append("Hindi / Hinglish (Latin script)")
+    if detected and re.search(r"[A-Za-z]{3,}", content) and not LATIN_HINT_RE.search(content):
+        detected.append("English (mixed)")
+    return list(dict.fromkeys(detected))
+
+
 def inspect_url(value):
     raw = value.strip().rstrip(".,);!?")
     candidate = raw if re.match(r"(?i)^https?://", raw) else "http://" + raw
@@ -37,11 +65,13 @@ def inspect_url(value):
     signals = []
     reasons = []
     points = 0
+
     def add(label, reason, weight):
         nonlocal points
-        signals.append({"title": label, "evidence": reason})
+        signals.append({"title": label, "evidence": reason, "points": weight})
         reasons.append(reason)
         points += weight
+
     if parsed.scheme.lower() not in ("http", "https"):
         add("Unsupported URL scheme", "Only HTTP and HTTPS URLs are recognized.", 15)
     if not host:
@@ -76,46 +106,126 @@ def inspect_url(value):
     return {"url": raw[:500], "host": host, "https": parsed.scheme.lower() == "https", "indicators": signals, "score": min(points, 55), "reason": " ".join(reasons)}
 
 
+def _url_contributions(inspected, applied_points, input_type):
+    rows = []
+    source_signals = inspected["indicators"]
+    if not source_signals or applied_points <= 0:
+        return rows
+    total_raw = sum(signal.get("points", 0) for signal in source_signals)
+    capped_raw = min(total_raw, 55)
+    remaining = min(applied_points, 25) if input_type != "url" else min(applied_points, 55)
+    raw_seen = 0
+    for signal in source_signals:
+        raw_seen += signal.get("points", 0)
+        capped_value = min(raw_seen, capped_raw)
+        previous_capped = min(raw_seen - signal.get("points", 0), capped_raw)
+        raw_share = max(0, capped_value - previous_capped)
+        if input_type != "url":
+            current_share = capped_value // 2
+            previous_share = previous_capped // 2
+            points = current_share - previous_share
+        else:
+            points = raw_share
+        points = min(points, remaining)
+        if points > 0:
+            rows.append({"signal": signal["title"], "points": points, "evidence": signal["evidence"], "source": "url_rule"})
+            remaining -= points
+        if remaining <= 0:
+            break
+    return rows
+
+
+def _cap_breakdown(rows, score):
+    capped = []
+    remaining = score
+    for row in rows:
+        points = min(row["points"], remaining)
+        if points > 0:
+            capped.append(dict(row, points=points))
+            remaining -= points
+        if remaining <= 0:
+            break
+    return capped
+
+
 def analyze_rules(content, input_type):
     indicators = []
     patterns = []
+    breakdown = []
+    matched_categories = set()
     score = 0
+
     for key, regex, weight, title, explanation in PATTERNS:
         matches = list(regex.finditer(content))
         if matches:
-            evidence = ", ".join(dict.fromkeys(m.group(0) for m in matches[:3]))[:180]
-            signal = {"title": title, "evidence": evidence}
-            indicators.append(signal)
+            evidence = ", ".join(dict.fromkeys(match.group(0) for match in matches[:3]))[:180]
+            indicators.append({"title": title, "evidence": evidence})
             patterns.append(title)
+            matched_categories.add(key)
             score += weight
+            breakdown.append({"signal": title, "points": weight, "evidence": evidence, "source": "rule"})
+
+    for key, regex, weight, title, explanation in MULTILINGUAL_PATTERNS:
+        if key in matched_categories:
+            continue
+        match = regex.search(content)
+        if match:
+            evidence = match.group(0)[:180]
+            indicators.append({"title": title, "evidence": evidence, "language_signal": True})
+            patterns.append(title)
+            matched_categories.add(key)
+            score += weight
+            breakdown.append({"signal": title, "points": weight, "evidence": evidence, "source": "multilingual_rule"})
+
     urls = []
     for match in URL_RE.finditer(content):
         inspected = inspect_url(match.group(0))
         urls.append(inspected)
         if inspected["indicators"]:
             indicators.extend(inspected["indicators"])
-            score += min(25, inspected["score"] // 2)
+            applied = min(25, inspected["score"] // 2)
+            score += applied
+            breakdown.extend(_url_contributions(inspected, applied, "message"))
+
     if input_type == "url" and not urls:
         inspected = inspect_url(content)
         urls.append(inspected)
         indicators.extend(inspected["indicators"])
         score += inspected["score"]
+        breakdown.extend(_url_contributions(inspected, inspected["score"], "url"))
     elif input_type == "url" and urls:
         score += urls[0]["score"]
+        breakdown.extend(_url_contributions(urls[0], urls[0]["score"], "url"))
+
     if len(URL_RE.findall(content)) > 2:
         indicators.append({"title": "Multiple links", "evidence": "The content contains several URLs."})
         score += 8
+        breakdown.append({"signal": "Multiple links", "points": 8, "evidence": "The content contains several URLs.", "source": "rule"})
+
     score = min(score, 100)
+    breakdown = _cap_breakdown(breakdown, score)
     if score == 0:
         explanation = "No strong phishing signals were detected by the current checks. This does not guarantee that the content is safe."
         recommendations = ["Verify unexpected requests through the sender's official website or a known phone number.", "Do not share passwords, payment details, or one-time codes in response to an unsolicited message."]
     else:
-        explanations = list(dict.fromkeys(x["evidence"] for x in indicators))
+        explanations = list(dict.fromkeys(item["evidence"] for item in indicators))
         explanation = "Detected signals: " + " ".join(explanations[:4])
         recommendations = ["Do not click links, open unexpected attachments, or share passwords or verification codes.", "Contact the organization using its official website or a known phone number to verify the request."]
-        if urls and any(x["indicators"] for x in urls):
+        if urls and any(url["indicators"] for url in urls):
             recommendations.append("Avoid visiting the flagged URL; navigate to the organization’s official site manually instead.")
-        if any("payment" in p.lower() or "financial" in p.lower() for p in patterns):
+        if any("payment" in pattern.lower() or "financial" in pattern.lower() for pattern in patterns):
             recommendations.append("Do not send money or gift cards until the request is independently confirmed.")
     preview = re.sub(r"\s+", " ", content).strip()[:180]
-    return {"risk_score": score, "risk_level": risk_level(score), "phishing_indicators": indicators, "social_engineering_patterns": patterns, "suspicious_urls": urls, "explanation": explanation, "recommendations": recommendations, "url_analysis": urls[0] if input_type == "url" and urls else None, "input_preview": preview}
+    return {
+        "risk_score": score,
+        "risk_level": risk_level(score),
+        "phishing_indicators": indicators,
+        "social_engineering_patterns": patterns,
+        "suspicious_urls": urls,
+        "explanation": explanation,
+        "recommendations": recommendations,
+        "url_analysis": urls[0] if input_type == "url" and urls else None,
+        "input_preview": preview,
+        "score_breakdown": breakdown,
+        "detected_languages": detect_languages(content),
+    }

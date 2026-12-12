@@ -1,4 +1,4 @@
-﻿"""REST API for security analysis."""
+"""REST API for security analysis."""
 import hashlib
 import logging
 import os
@@ -65,9 +65,12 @@ def health():
 
 def run_analysis(content, input_type):
     result = analyze_rules(content, input_type)
+    rule_score = result["risk_score"]
     ai, ai_status = analyze_with_llm(content, input_type)
     if ai:
         result["risk_score"] = max(result["risk_score"], ai["risk_score"])
+        if ai["risk_score"] > rule_score:
+            result["score_breakdown"].append({"signal": "AI assessment adjustment", "points": ai["risk_score"] - rule_score, "evidence": ai["explanation"][:240], "source": "ai"})
         result["risk_level"] = risk_level(result["risk_score"])
         result["phishing_indicators"] = result["phishing_indicators"] + [{"title": str(x)[:160], "evidence": "Additional language-model finding"} for x in ai["phishing_indicators"][:8] if str(x)[:160] not in [i["title"] for i in result["phishing_indicators"]]]
         result["social_engineering_patterns"] = list(dict.fromkeys(result["social_engineering_patterns"] + [str(x)[:120] for x in ai["social_engineering_patterns"][:8]]))
@@ -79,7 +82,7 @@ def run_analysis(content, input_type):
         result["analysis_mode"] = "rule_based"
     result["ai_status"] = ai_status
     scan_id = str(uuid.uuid4())
-    record = {"scan_id": scan_id, "input_type": input_type, "input_preview": result.pop("input_preview"), "input_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(), "risk_score": result["risk_score"], "risk_level": result["risk_level"], "phishing_indicators": result["phishing_indicators"], "social_engineering_patterns": result["social_engineering_patterns"], "suspicious_urls": result["suspicious_urls"], "url_analysis": result["url_analysis"], "explanation": result["explanation"], "recommendations": result["recommendations"], "analysis_mode": result["analysis_mode"], "ai_status": result["ai_status"], "created_at": datetime.now(timezone.utc).isoformat()}
+    record = {"scan_id": scan_id, "input_type": input_type, "input_preview": result.pop("input_preview"), "input_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(), "risk_score": result["risk_score"], "risk_level": result["risk_level"], "phishing_indicators": result["phishing_indicators"], "social_engineering_patterns": result["social_engineering_patterns"], "score_breakdown": result["score_breakdown"], "detected_languages": result["detected_languages"], "suspicious_urls": result["suspicious_urls"], "url_analysis": result["url_analysis"], "explanation": result["explanation"], "recommendations": result["recommendations"], "analysis_mode": result["analysis_mode"], "ai_status": result["ai_status"], "created_at": datetime.now(timezone.utc).isoformat()}
     result.update({k: record[k] for k in ("scan_id", "input_type", "created_at")})
     result["saved"] = save_scan(record)
     return result
